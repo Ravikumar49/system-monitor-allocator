@@ -11,8 +11,62 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <nlohmann/json.hpp>
+#include <new>
+#include <cstddef>
 
 using json = nlohmann::json;
+
+extern "C" {
+    #include "balloc.h"
+}
+
+void* operator new(std::size_t size) {
+    fprintf(stderr, "C++ [NEW] operator called! Requesting %zu bytes...\n", size);
+    void* ptr = bmalloc(size);
+    if (ptr) {
+        return ptr;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* ptr) noexcept {
+    fprintf(stderr, "C++ [DELETE] operator called!\n");
+    bfree(ptr);
+}
+
+void* operator new[](std::size_t size) {
+    return operator new(size);
+}
+
+void operator delete[](void* ptr) noexcept {
+    operator delete(ptr);
+}
+
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    return bmalloc(size);
+}
+
+void operator delete(void* ptr, const std::nothrow_t&) noexcept {
+    bfree(ptr);
+}
+
+extern "C" {
+    void* malloc(size_t size) {
+        return bmalloc(size);
+    }
+    
+    void free(void* ptr) {
+        bfree(ptr);
+    }
+    
+    void* calloc(size_t num, size_t size) {
+        return bcalloc(num, size);
+    }
+    
+    void* realloc(void* ptr, size_t size) {
+        return brealloc(ptr, size);
+    }
+}
 
 class SystemMonitor {
 private:
@@ -116,6 +170,44 @@ private:
     }
 
 public:
+    json get_allocator_stats() {
+    json stats; // The JSON object we will build
+    
+    // 1. Get total memory managed (from the #define in balloc.h)
+    stats["total_managed"] = maximum_size;
+
+    // 2. Create an array for free blocks per height
+    json free_blocks_array = json::array();
+    
+    // 3. Keep track of total free memory
+    unsigned long total_free_mem = 0;
+
+    // Loop from the smallest height (e.g., 12) to the largest (e.g., 0)
+    for (int i = maximum_height; i >= minimum_height; i--) {
+        int count = 0;
+        meta_ptr node = freeList[i]; // Access the global freeList
+        
+        // Count the nodes in this height's linked list
+        while (node != NULL) {
+            count++;
+            node = node->next;
+        }
+        
+        // Add the count to our JSON array
+        free_blocks_array.push_back(count);
+        
+        // Add to our total free memory
+        // (This function is from balloc.c)
+        total_free_mem += (unsigned long)count * compute_size(i);
+    }
+
+    // Add our finished stats to the main JSON object
+    stats["free_blocks_per_height"] = free_blocks_array;
+    stats["total_free"] = total_free_mem;
+    stats["total_in_use"] = maximum_size - total_free_mem;
+
+    return stats;
+    }
     json getSystemStats() {
         json stats;
         stats["cpu_usage"] = getCPUUsage();
@@ -131,6 +223,7 @@ public:
             processes.push_back(process);
         }
         stats["processes"] = processes;
+        stats["allocator_stats"] = get_allocator_stats();
         
         return stats;
     }
